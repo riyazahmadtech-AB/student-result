@@ -85,7 +85,11 @@ def admin_login():
     return page("Admin login", "<form method=post>"+HIDDEN+"<label>Username<input name=user required></label><label>Password<input type=password name=password required></label><button>Log in</button></form>", msg)
 
 def import_students(file):
-    ws = openpyxl.load_workbook(file, read_only=True, data_only=True).active
+    fid = uuid.uuid4().hex
+    (DATA / "excel").mkdir(exist_ok=True)
+    path = DATA / "excel" / (fid + ".xlsx")
+    file.save(path); file.stream.seek(0)
+    ws = openpyxl.load_workbook(path, read_only=True, data_only=True).active
     rows = ws.iter_rows(values_only=True)
     head = [re.sub(r"[^a-z]", "", str(h).lower()) for h in next(rows)]
     cols = {"fac": "facultyno", "enr": "enrolno", "deb": "debid", "name": "nameofthestudents"}
@@ -95,9 +99,12 @@ def import_students(file):
     for r in rows:
         s = {k: r[head.index(v)] for k, v in cols.items()}
         if s["fac"] and s["enr"] and s["deb"]:
-            students[norm(s["fac"])] = {"enr": norm(s["enr"]), "deb": num(s["deb"]), "name": str(s["name"] or "")}
+            students[norm(s["fac"])] = {"enr": norm(s["enr"]), "deb": num(s["deb"]), "name": str(s["name"] or ""), "file": fid}
             n += 1
     save("students.json", students)
+    files = load("excel.json")
+    files[fid] = {"name": file.filename, "date": time.strftime("%d-%m-%Y %H:%M")}
+    save("excel.json", files)
     return f"{n} students imported."
 
 def text(el):
@@ -107,7 +114,7 @@ def convert(folder, files, fmt):
     subprocess.run([SOFFICE, "--headless", "--convert-to", fmt, "--outdir", str(folder), *map(str, files)],
                    check=True, timeout=240, capture_output=True)
 
-def import_results(file, course, sem):
+def import_results(file, course, sem, year):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         src = td / ("source" + Path(file.filename).suffix.lower())
@@ -148,12 +155,13 @@ def import_results(file, course, sem):
         convert(td, parts, "pdf")
         rid = uuid.uuid4().hex
         out = DATA / rid; out.mkdir()
+        shutil.copy(src, out / ("original" + src.suffix))
         for n in range(len(parts)): shutil.move(str(td / f"{n}.pdf"), out / f"{n}.pdf")
     results = load("results.json")
     for old, r in list(results.items()):
-        if (r["course"], r["sem"]) == (course, sem):
+        if (r["course"], r["sem"], r.get("session", "")) == (course, sem, year):
             shutil.rmtree(DATA / old, ignore_errors=True); del results[old]
-    results[rid] = {"course": course, "sem": sem, "rows": found}
+    results[rid] = {"course": course, "sem": sem, "session": year, "rows": found, "name": file.filename}
     save("results.json", results)
     students = load("students.json")
     bad = [x["fac"] for x in found if students.get(x["fac"], {}).get("enr") != x["enr"]]
@@ -171,24 +179,45 @@ def admin():
                 if results.pop(form["id"], None):
                     save("results.json", results); shutil.rmtree(DATA / form["id"], ignore_errors=True)
                     msg = "Result deleted."
+            elif form["action"] == "delete_excel":
+                files = load("excel.json")
+                if files.pop(form["id"], None):
+                    save("students.json", {k: v for k, v in load("students.json").items() if v.get("file") != form["id"]})
+                    save("excel.json", files); (DATA / "excel" / (form["id"] + ".xlsx")).unlink(missing_ok=True)
+                    msg = "Excel file and its student records deleted."
             elif form["action"] == "students":
                 if not f or not f.filename.lower().endswith(".xlsx"): raise ValueError("Choose an .xlsx file.")
                 msg = import_students(f)
             else:
                 if not f or not f.filename.lower().endswith((".doc", ".docx")): raise ValueError("Choose a Word file.")
                 course = " ".join(form["course"].split()).upper()
-                msg = import_results(f, course, form["sem"])
+                year = "".join(form["year"].split())
+                if not re.fullmatch(r"20\d\d-(20)?\d\d", year): raise ValueError("Enter the session like 2025-2026.")
+                msg = import_results(f, course, form["sem"], year)
         except ValueError as e: msg = str(e)
         except Exception:
             app.logger.exception("upload failed"); msg = "Upload failed. Check the file and that LibreOffice is installed."
     body = ("<h3>1. Student details (Excel)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
       "<input type=file name=file accept=.xlsx required><button name=action value=students>Upload students</button></form>"
+      "{% for id,x in excel.items() %}<form method=post onsubmit=\"return confirm('Delete this file and its students?')\">" + HIDDEN +
+      "<input type=hidden name=id value='{{id}}'><a href='/admin/file/{{id}}'>{{x.name}}</a> ({{x.date}})<button name=action value=delete_excel>Delete</button></form>{% endfor %}"
       "<h3>2. Results (Word)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
       "<label>Course<input name=course value=MLIS required></label><label>Semester<select name=sem>{% for n in range(1,9) %}<option>{{n}}</option>{% endfor %}</select></label>"
+      "<label>Session<input name=year placeholder=2025-2026 required></label>"
       "<input type=file name=file accept=.doc,.docx required><button name=action value=results>Upload results</button></form>"
-      "<h3>Published</h3>{% for id,r in results.items() %}<form method=post>" + HIDDEN +
-      "<input type=hidden name=id value='{{id}}'>{{r.course}}, semester {{r.sem}} ({{r.rows|length}} students)<button name=action value=delete>Delete</button></form>{% else %}<p>Nothing yet.</p>{% endfor %}<a href=/logout>Log out</a>")
-    return page("Admin: upload results", body, msg, results=load("results.json"))
+      "<h3>Published</h3>{% for id,r in results.items() %}<form method=post onsubmit=\"return confirm('Delete this result and its file?')\">" + HIDDEN +
+      "<input type=hidden name=id value='{{id}}'>{{r.course}}, semester {{r.sem}}, {{r.session}} ({{r.rows|length}} students) <a href='/admin/file/{{id}}'>{{r.name or 'file'}}</a><button name=action value=delete>Delete</button></form>{% else %}<p>Nothing yet.</p>{% endfor %}<a href=/logout>Log out</a>")
+    return page("Admin: upload results", body, msg, results=load("results.json"), excel=load("excel.json"))
+
+@app.route("/admin/file/<fid>")
+@need("admin")
+def admin_file(fid):
+    if fid in load("excel.json"):
+        return send_file(DATA / "excel" / (fid + ".xlsx"), as_attachment=True)
+    if fid in load("results.json"):
+        for p in (DATA / fid).glob("original.*"):
+            return send_file(p, as_attachment=True)
+    abort(404)
 
 @app.route("/student/login", methods=["GET", "POST"])
 def student_login():
@@ -210,14 +239,14 @@ def mine():
     for rid, r in load("results.json").items():
         for i, x in enumerate(r["rows"]):
             if s and x["fac"] == session["fac"] and x["enr"] == s["enr"]:
-                out.append((rid, i, r["course"], r["sem"]))
+                out.append((rid, i, r["course"], r["sem"], r.get("session", "")))
     return s, out
 
 @app.route("/student")
 @need("student")
 def student():
     s, out = mine()
-    return page("Your results", "<p>{{s.name if s else ''}}</p>{% for id,i,c,n in out %}<p><a href='/student/result/{{id}}/{{i}}' target=_blank>{{c}}, semester {{n}}: view result</a></p>{% else %}<p>Your result has not been uploaded yet.</p>{% endfor %}<a href=/logout>Log out</a>", s=s, out=out)
+    return page("Your results", "<p>{{s.name if s else ''}}</p>{% for id,i,c,n,y in out %}<p><a href='/student/result/{{id}}/{{i}}' target=_blank>{{c}}, semester {{n}}, {{y}}: view result</a></p>{% else %}<p>Your result has not been uploaded yet.</p>{% endfor %}<a href=/logout>Log out</a>", s=s, out=out)
 
 @app.route("/student/result/<rid>/<int:i>")
 @need("student")
