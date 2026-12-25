@@ -87,28 +87,51 @@ def admin_login():
             fails[request.remote_addr].append(time.time()); msg = "Wrong username or password."
     return page("Admin login", "<form method=post>"+HIDDEN+"<label>Username<input name=user required></label><label>Password<input type=password name=password required></label><button>Log in</button></form>", msg)
 
-def import_students(file):
+def read_students(path):
+    """Read every sheet of the Excel file; the sheet name is the course."""
+    cols = {"fac": "facultyno", "enr": "enrolno", "deb": "debid", "name": "nameofthestudents"}
+    book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    found = []
+    for ws in book.worksheets:
+        head = None
+        for r in ws.iter_rows(values_only=True):
+            if head is None:
+                if not any(v not in (None, "") for v in r): continue
+                clean = [re.sub(r"[^a-z]", "", str(v).lower()) for v in r]
+                if "facultyno" in clean:
+                    missing = [v for v in cols.values() if v not in clean]
+                    if missing: raise ValueError(f"Sheet {ws.title}: column missing: " + ", ".join(missing))
+                    head = clean
+                continue
+            x = {k: r[head.index(v)] if head.index(v) < len(r) else None for k, v in cols.items()}
+            if x["fac"] and x["enr"] and x["deb"]: found.append(dict(x, course=ws.title.strip()))
+        if head is None and (ws.max_row or 0) > 1: raise ValueError(f"Sheet {ws.title}: no Faculty No column.")
+    book.close()
+    return found
+
+def import_students(file, admission):
     fid = uuid.uuid4().hex
     stored = stored_name(file.filename, fid, ".xlsx")
     path = BASE / stored
-    file.save(path); file.stream.seek(0)
-    ws = openpyxl.load_workbook(path, read_only=True, data_only=True).active
-    rows = ws.iter_rows(values_only=True)
-    head = [re.sub(r"[^a-z]", "", str(h).lower()) for h in next(rows)]
-    cols = {"fac": "facultyno", "enr": "enrolno", "deb": "debid", "name": "nameofthestudents"}
-    missing = [v for v in cols.values() if v not in head]
-    if missing: raise ValueError("Excel columns not found: " + ", ".join(missing))
-    students, n = load("students.json"), 0
-    for r in rows:
-        s = {k: r[head.index(v)] for k, v in cols.items()}
-        if s["fac"] and s["enr"] and s["deb"]:
-            students[norm(s["fac"])] = {"enr": norm(s["enr"]), "deb": num(s["deb"]), "name": str(s["name"] or ""), "file": fid}
-            n += 1
-    save("students.json", students)
-    files = load("excel.json")
-    files[fid] = {"name": file.filename, "stored": stored, "date": time.strftime("%d-%m-%Y %H:%M")}
-    save("excel.json", files)
-    return f"{n} students imported."
+    file.save(path)
+    try:
+        rows = read_students(path)
+        if not rows: raise ValueError("No students found in the Excel file.")
+        files = load("excel.json")
+        old = [k for k, v in files.items() if v.get("session") == admission]
+        students = {k: v for k, v in load("students.json").items() if v.get("file") not in old}
+        for x in rows:
+            fac = norm(x["fac"])
+            if fac in students: raise ValueError(f"Faculty number {fac} appears twice. Nothing was changed.")
+            students[fac] = {"enr": norm(x["enr"]), "deb": num(x["deb"]), "name": str(x["name"] or ""),
+                             "course": x["course"], "session": admission, "file": fid}
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    for k in old: remove_upload(files.pop(k))
+    files[fid] = {"name": file.filename, "stored": stored, "session": admission, "date": time.strftime("%d-%m-%Y %H:%M")}
+    save("students.json", students); save("excel.json", files)
+    return f"{len(rows)} students imported for {admission}."
 
 def stored_name(filename, fid, ext):
     return (Path(secure_filename(filename)).stem or "upload") + "_" + fid[:8] + ext
@@ -202,7 +225,9 @@ def admin():
                     msg = "Excel file and its student records deleted."
             elif form["action"] == "students":
                 if not f or not f.filename.lower().endswith(".xlsx"): raise ValueError("Choose an .xlsx file.")
-                msg = import_students(f)
+                admission = " ".join(form["admission"].split()).upper()
+                if not admission: raise ValueError("Enter the admission session.")
+                msg = import_students(f, admission)
             else:
                 if not f or not f.filename.lower().endswith(".pdf"): raise ValueError("Choose a PDF file.")
                 course = " ".join(form["course"].split()).upper()
@@ -212,15 +237,16 @@ def admin():
         except ValueError as e: msg = str(e)
         except Exception:
             app.logger.exception("upload failed"); msg = "Upload failed. Check the file and see the terminal for details."
-    body = ("<h3>1. Student details (Excel)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
+    body = ("<h3>1. Student details (Excel, one sheet per course)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
+      "<input name=admission list=adm placeholder='Admission session' required><datalist id=adm><option value='2025-26'><option value='January 2026'></datalist>"
       "<input type=file name=file accept=.xlsx required><button name=action value=students>Upload students</button></form>"
       "<h3>2. Results (PDF)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
       "<label>Course<input name=course value=MLIS required></label><label>Semester<select name=sem>{% for n in range(1,9) %}<option>{{n}}</option>{% endfor %}</select></label>"
-      "<label>Session<input name=year placeholder=2025-2026 required></label>"
+      "<label>Exam session<input name=year placeholder=2025-2026 required></label>"
       "<input type=file name=file accept=.pdf required><button name=action value=results>Upload results</button></form>"
       "<hr><h3>Uploaded files</h3>"
       "{% for id,x in excel.items() %}<form method=post onsubmit=\"return confirm('Delete this file and its students?')\">" + HIDDEN +
-      "<input type=hidden name=id value='{{id}}'>Excel: <a href='/admin/file/{{id}}'>{{x.name}}</a> ({{x.date}})<button name=action value=delete_excel>Delete</button></form>{% endfor %}"
+      "<input type=hidden name=id value='{{id}}'>Excel: <a href='/admin/file/{{id}}'>{{x.name}}</a> ({{x.session}}, {{x.date}})<button name=action value=delete_excel>Delete</button></form>{% endfor %}"
       "{% for id,r in results.items() %}<form method=post onsubmit=\"return confirm('Delete this result and its file?')\">" + HIDDEN +
       "<input type=hidden name=id value='{{id}}'>Result: <a href='/admin/file/{{id}}'>{{r.name or 'file'}}</a> ({{r.course}}, semester {{r.sem}}, {{r.session}}, {{r.rows|length}} students)<button name=action value=delete>Delete</button></form>{% endfor %}"
       "{% if not excel and not results %}<p>No files yet.</p>{% endif %}<a href=/logout>Log out</a>")
@@ -261,7 +287,7 @@ def mine():
 @need("student")
 def student():
     s, out = mine()
-    return page("Your results", "<p>{{s.name if s else ''}}</p>{% for id,i,c,n,y in out %}<p><a href='/student/result/{{id}}/{{i}}' target=_blank>{{c}}, semester {{n}}, {{y}}: view result</a></p>{% else %}<p>Your result has not been uploaded yet.</p>{% endfor %}<a href=/logout>Log out</a>", s=s, out=out)
+    return page("Your results", "<p>{{s.name if s else ''}}{% if s and s.course %}: {{s.course}}, admission {{s.session}}{% endif %}</p>{% for id,i,c,n,y in out %}<p><a href='/student/result/{{id}}/{{i}}' target=_blank>{{c}}, semester {{n}}, {{y}}: view result</a></p>{% else %}<p>Your result has not been uploaded yet.</p>{% endfor %}<a href=/logout>Log out</a>", s=s, out=out)
 
 @app.route("/student/result/<rid>/<int:i>")
 @need("student")
