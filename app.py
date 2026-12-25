@@ -1,13 +1,16 @@
 import os, re, io, copy, json, time, uuid, shutil, secrets, subprocess, tempfile
 from functools import wraps
 from pathlib import Path
-import openpyxl, docx
-from docx.oxml.ns import qn
+import openpyxl, pdfplumber, pypdfium2
+from PIL import Image
+from werkzeug.utils import secure_filename
 from flask import Flask, request, session, redirect, abort, send_file, render_template_string
 
 ADMIN_USER = "admin"
 ADMIN_PASSWORD = "123456"  # change before using real student data
-SOFFICE = os.environ.get("SOFFICE") or shutil.which("soffice") or r"C:\Program Files\LibreOffice\program\soffice.exe"
+BASE = Path(__file__).resolve().parent  # uploaded Excel and PDF files are saved here
+if not (BASE / ".gitignore").exists():
+    (BASE / ".gitignore").write_text("*.pdf\n*.xlsx\ndata/\n")
 DATA = Path(__file__).parent / "data"; DATA.mkdir(exist_ok=True)
 
 app = Flask(__name__)
@@ -86,8 +89,8 @@ def admin_login():
 
 def import_students(file):
     fid = uuid.uuid4().hex
-    (DATA / "excel").mkdir(exist_ok=True)
-    path = DATA / "excel" / (fid + ".xlsx")
+    stored = stored_name(file.filename, fid, ".xlsx")
+    path = BASE / stored
     file.save(path); file.stream.seek(0)
     ws = openpyxl.load_workbook(path, read_only=True, data_only=True).active
     rows = ws.iter_rows(values_only=True)
@@ -103,65 +106,73 @@ def import_students(file):
             n += 1
     save("students.json", students)
     files = load("excel.json")
-    files[fid] = {"name": file.filename, "date": time.strftime("%d-%m-%Y %H:%M")}
+    files[fid] = {"name": file.filename, "stored": stored, "date": time.strftime("%d-%m-%Y %H:%M")}
     save("excel.json", files)
     return f"{n} students imported."
 
-def text(el):
-    return "\n".join("".join(t.text or "" for t in p.iter(qn("w:t"))) for p in el.iter(qn("w:p")))
+def stored_name(filename, fid, ext):
+    return (Path(secure_filename(filename)).stem or "upload") + "_" + fid[:8] + ext
 
-def convert(folder, files, fmt):
-    subprocess.run([SOFFICE, "--headless", "--convert-to", fmt, "--outdir", str(folder), *map(str, files)],
-                   check=True, timeout=240, capture_output=True)
+def remove_upload(entry):
+    if entry.get("stored"): (BASE / entry["stored"]).unlink(missing_ok=True)
+
+def student_areas(page):
+    """For each student: the page heading, own table and signature lines, as (top, bottom) strips."""
+    lines = page.extract_text_lines()
+    starts = [i for i, l in enumerate(lines) if "Name of the Candidate" in l["text"]]
+    ends = []
+    for n, i in enumerate(starts):
+        limit = starts[n+1] if n+1 < len(starts) else len(lines)
+        end = next((j for j in range(i, limit) if re.match(r"\W*Result\b", lines[j]["text"])), None)
+        if end is None: raise ValueError("A student's table has no Result line on the same page.")
+        ends.append(end)
+    if len(re.findall(r"Faculty\s*No", page.extract_text() or "")) != len(starts):
+        raise ValueError("The PDF layout was not recognised. Keep each student's table on one page.")
+    if not starts: return []
+    sign = next((l["top"] for l in lines[ends[-1]+1:] if "Processed by" in l["text"]), None)
+    areas = []
+    for i, j in zip(starts, ends):
+        strips = [(0, lines[starts[0]]["top"] - 3),
+                  (lines[i]["top"] - 3, lines[j]["bottom"] + 4)]
+        if sign is not None: strips.append((sign - 20, page.height))
+        areas.append((strips, "\n".join(l["text"] for l in lines[i:j+1])))
+    return areas
 
 def import_results(file, course, sem, year):
-    with tempfile.TemporaryDirectory() as td:
-        td = Path(td)
-        src = td / ("source" + Path(file.filename).suffix.lower())
-        file.save(src)
-        if src.suffix == ".doc": convert(td, [src], "docx")
-        data = (td / "source.docx").read_bytes()
-        kids = [c for c in docx.Document(io.BytesIO(data)).element.body if c.tag != qn("w:sectPr")]
-        tables = [i for i, c in enumerate(kids) if c.tag == qn("w:tbl") and re.search(r"Faculty\s*No", text(c))]
-        if not tables: raise ValueError("No student result tables found in the Word file.")
-        header = list(range(tables[0]))
-        footer = []
-        start = next((i for i, c in enumerate(kids) if i > tables[0] and "Processed by" in text(c)), None)
-        if start is not None:
-            for i in range(start, min(start+8, len(kids))):
-                if kids[i].tag == qn("w:tbl"): break
-                footer.append(i)
-                if "Centre for Distance" in text(kids[i]): break
-        found, parts = [], []
-        for n, t in enumerate(tables):
-            block = text(kids[t])
-            fac = re.search(r"Faculty\s*No\s*\.?\s*:\s*([^\n]+)", block)
-            enr = re.search(r"Enrol+ment\s*No\s*\.?\s*:\s*([^\n]+)", block)
-            if not (fac and enr): raise ValueError(f"Table {n+1}: faculty or enrolment number is missing.")
-            d = docx.Document(io.BytesIO(data))
-            body = d.element.body
-            all_kids = [c for c in body if c.tag != qn("w:sectPr")]
-            keep = set(header + [t] + footer)
-            for i, c in enumerate(all_kids):
-                if i not in keep: body.remove(c)
-            for br in list(body.iter(qn("w:br"))):
-                if br.get(qn("w:type")) == "page": br.getparent().remove(br)
-            for tag in ("w:pageBreakBefore", "w:lastRenderedPageBreak"):
-                for x in list(body.iter(qn(tag))): x.getparent().remove(x)
-            for p in body.findall(qn("w:p")):
-                for x in p.findall(qn("w:pPr") + "/" + qn("w:sectPr")): x.getparent().remove(x)
-            part = td / f"{n}.docx"; d.save(part); parts.append(part)
-            found.append({"fac": norm(fac[1]), "enr": norm(enr[1])})
-        convert(td, parts, "pdf")
-        rid = uuid.uuid4().hex
-        out = DATA / rid; out.mkdir()
-        shutil.copy(src, out / ("original" + src.suffix))
-        for n in range(len(parts)): shutil.move(str(td / f"{n}.pdf"), out / f"{n}.pdf")
+    rid = uuid.uuid4().hex
+    out = DATA / rid; out.mkdir()
+    stored = stored_name(file.filename, rid, ".pdf")
+    try:
+        file.save(BASE / stored)
+        found, scale = [], 2.5
+        pdf = pypdfium2.PdfDocument(str(BASE / stored))
+        with pdfplumber.open(BASE / stored) as doc:
+            for p, page in enumerate(doc.pages):
+                areas = student_areas(page)
+                if not areas: continue
+                # Saved as pictures, so no hidden text of another student remains
+                image = pdf[p].render(scale=scale).to_pil().convert("RGB")
+                for strips, body in areas:
+                    fac = re.search(r"Faculty\s*No\s*\.?\s*:\s*(\S+)", body)
+                    enr = re.search(r"Enrol+ment\s*No\s*\.?\s*:\s*(\S+)", body)
+                    if not (fac and enr): raise ValueError(f"Page {p+1}: faculty or enrolment number is missing.")
+                    cuts = [image.crop((0, int(max(t, 0)*scale), image.width, int(b*scale))) for t, b in strips]
+                    sheet = Image.new("RGB", (image.width, sum(c.height for c in cuts)), "white")
+                    y = 0
+                    for c in cuts:
+                        sheet.paste(c, (0, y)); y += c.height
+                    sheet.save(out / f"{len(found)}.pdf", resolution=72*scale)
+                    found.append({"fac": norm(fac[1]), "enr": norm(enr[1])})
+        pdf.close()
+        if not found: raise ValueError("No students found. Upload a text PDF, not a scanned one.")
+    except Exception:
+        shutil.rmtree(out, ignore_errors=True); (BASE / stored).unlink(missing_ok=True)
+        raise
     results = load("results.json")
     for old, r in list(results.items()):
         if (r["course"], r["sem"], r.get("session", "")) == (course, sem, year):
-            shutil.rmtree(DATA / old, ignore_errors=True); del results[old]
-    results[rid] = {"course": course, "sem": sem, "session": year, "rows": found, "name": file.filename}
+            shutil.rmtree(DATA / old, ignore_errors=True); remove_upload(r); del results[old]
+    results[rid] = {"course": course, "sem": sem, "session": year, "rows": found, "name": file.filename, "stored": stored}
     save("results.json", results)
     students = load("students.json")
     bad = [x["fac"] for x in found if students.get(x["fac"], {}).get("enr") != x["enr"]]
@@ -176,47 +187,51 @@ def admin():
             f, form = request.files.get("file"), request.form
             if form["action"] == "delete":
                 results = load("results.json")
-                if results.pop(form["id"], None):
+                old = results.pop(form["id"], None)
+                if old:
+                    remove_upload(old)
                     save("results.json", results); shutil.rmtree(DATA / form["id"], ignore_errors=True)
                     msg = "Result deleted."
             elif form["action"] == "delete_excel":
                 files = load("excel.json")
-                if files.pop(form["id"], None):
+                old = files.pop(form["id"], None)
+                if old:
+                    remove_upload(old)
                     save("students.json", {k: v for k, v in load("students.json").items() if v.get("file") != form["id"]})
-                    save("excel.json", files); (DATA / "excel" / (form["id"] + ".xlsx")).unlink(missing_ok=True)
+                    save("excel.json", files)
                     msg = "Excel file and its student records deleted."
             elif form["action"] == "students":
                 if not f or not f.filename.lower().endswith(".xlsx"): raise ValueError("Choose an .xlsx file.")
                 msg = import_students(f)
             else:
-                if not f or not f.filename.lower().endswith((".doc", ".docx")): raise ValueError("Choose a Word file.")
+                if not f or not f.filename.lower().endswith(".pdf"): raise ValueError("Choose a PDF file.")
                 course = " ".join(form["course"].split()).upper()
                 year = "".join(form["year"].split())
                 if not re.fullmatch(r"20\d\d-(20)?\d\d", year): raise ValueError("Enter the session like 2025-2026.")
                 msg = import_results(f, course, form["sem"], year)
         except ValueError as e: msg = str(e)
         except Exception:
-            app.logger.exception("upload failed"); msg = "Upload failed. Check the file and that LibreOffice is installed."
+            app.logger.exception("upload failed"); msg = "Upload failed. Check the file and see the terminal for details."
     body = ("<h3>1. Student details (Excel)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
       "<input type=file name=file accept=.xlsx required><button name=action value=students>Upload students</button></form>"
-      "{% for id,x in excel.items() %}<form method=post onsubmit=\"return confirm('Delete this file and its students?')\">" + HIDDEN +
-      "<input type=hidden name=id value='{{id}}'><a href='/admin/file/{{id}}'>{{x.name}}</a> ({{x.date}})<button name=action value=delete_excel>Delete</button></form>{% endfor %}"
-      "<h3>2. Results (Word)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
+      "<h3>2. Results (PDF)</h3><form method=post enctype=multipart/form-data>" + HIDDEN +
       "<label>Course<input name=course value=MLIS required></label><label>Semester<select name=sem>{% for n in range(1,9) %}<option>{{n}}</option>{% endfor %}</select></label>"
       "<label>Session<input name=year placeholder=2025-2026 required></label>"
-      "<input type=file name=file accept=.doc,.docx required><button name=action value=results>Upload results</button></form>"
-      "<h3>Published</h3>{% for id,r in results.items() %}<form method=post onsubmit=\"return confirm('Delete this result and its file?')\">" + HIDDEN +
-      "<input type=hidden name=id value='{{id}}'>{{r.course}}, semester {{r.sem}}, {{r.session}} ({{r.rows|length}} students) <a href='/admin/file/{{id}}'>{{r.name or 'file'}}</a><button name=action value=delete>Delete</button></form>{% else %}<p>Nothing yet.</p>{% endfor %}<a href=/logout>Log out</a>")
+      "<input type=file name=file accept=.pdf required><button name=action value=results>Upload results</button></form>"
+      "<hr><h3>Uploaded files</h3>"
+      "{% for id,x in excel.items() %}<form method=post onsubmit=\"return confirm('Delete this file and its students?')\">" + HIDDEN +
+      "<input type=hidden name=id value='{{id}}'>Excel: <a href='/admin/file/{{id}}'>{{x.name}}</a> ({{x.date}})<button name=action value=delete_excel>Delete</button></form>{% endfor %}"
+      "{% for id,r in results.items() %}<form method=post onsubmit=\"return confirm('Delete this result and its file?')\">" + HIDDEN +
+      "<input type=hidden name=id value='{{id}}'>Result: <a href='/admin/file/{{id}}'>{{r.name or 'file'}}</a> ({{r.course}}, semester {{r.sem}}, {{r.session}}, {{r.rows|length}} students)<button name=action value=delete>Delete</button></form>{% endfor %}"
+      "{% if not excel and not results %}<p>No files yet.</p>{% endif %}<a href=/logout>Log out</a>")
     return page("Admin: upload results", body, msg, results=load("results.json"), excel=load("excel.json"))
 
 @app.route("/admin/file/<fid>")
 @need("admin")
 def admin_file(fid):
-    if fid in load("excel.json"):
-        return send_file(DATA / "excel" / (fid + ".xlsx"), as_attachment=True)
-    if fid in load("results.json"):
-        for p in (DATA / fid).glob("original.*"):
-            return send_file(p, as_attachment=True)
+    entry = load("excel.json").get(fid) or load("results.json").get(fid)
+    if entry and entry.get("stored"):
+        return send_file(BASE / entry["stored"], as_attachment=True)
     abort(404)
 
 @app.route("/student/login", methods=["GET", "POST"])
