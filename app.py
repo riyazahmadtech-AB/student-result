@@ -139,20 +139,25 @@ def stored_name(filename, fid, ext):
 def remove_upload(entry):
     if entry.get("stored"): (BASE / entry["stored"]).unlink(missing_ok=True)
 
+def squash(t):
+    return re.sub(r"\s", "", t).lower()
+
 def student_areas(page):
     """For each student: the page heading, own table and signature lines, as (top, bottom) strips."""
     lines = page.extract_text_lines()
-    starts = [i for i, l in enumerate(lines) if "Name of the Candidate" in l["text"]]
+    starts = [i for i, l in enumerate(lines) if re.search(r"nameof(the)?candidate", squash(l["text"]))]
     ends = []
     for n, i in enumerate(starts):
         limit = starts[n+1] if n+1 < len(starts) else len(lines)
         end = next((j for j in range(i, limit) if re.match(r"\W*Result\b", lines[j]["text"])), None)
         if end is None: raise ValueError("A student's table has no Result line on the same page.")
         ends.append(end)
-    if len(re.findall(r"Faculty\s*No", page.extract_text() or "")) != len(starts):
-        raise ValueError("The PDF layout was not recognised. Keep each student's table on one page.")
+    numbers = squash(page.extract_text() or "").count("facultyno")
+    if numbers != len(starts):
+        raise ValueError(f"Page {page.page_number}: found {len(starts)} 'Name of the Candidate' and {numbers} 'Faculty No'. "
+                         "Each student needs both, with the whole table on one page.")
     if not starts: return []
-    sign = next((l["top"] for l in lines[ends[-1]+1:] if "Processed by" in l["text"]), None)
+    sign = next((l["top"] for l in lines[ends[-1]+1:] if "processedby" in squash(l["text"])), None)
     areas = []
     for i, j in zip(starts, ends):
         strips = [(0, lines[starts[0]]["top"] - 3),
