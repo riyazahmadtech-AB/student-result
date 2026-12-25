@@ -6,9 +6,7 @@ from docx.oxml.ns import qn
 from flask import Flask, request, session, redirect, abort, send_file, render_template_string
 
 ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD")
-if not ADMIN_PASSWORD:
-    raise SystemExit("Set the ADMIN_PASSWORD environment variable first.")
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or "123456"  # default: change before real use
 SOFFICE = os.environ.get("SOFFICE") or shutil.which("soffice") or r"C:\Program Files\LibreOffice\program\soffice.exe"
 DATA = Path(__file__).parent / "data"; DATA.mkdir(exist_ok=True)
 
