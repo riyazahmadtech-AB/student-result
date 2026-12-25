@@ -5,8 +5,8 @@ import openpyxl, docx
 from docx.oxml.ns import qn
 from flask import Flask, request, session, redirect, abort, send_file, render_template_string
 
-ADMIN_USER = os.environ.get("ADMIN_USER", "admin")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD") or "123456"  # default: change before real use
+ADMIN_USER = "admin"
+ADMIN_PASSWORD = "123456"  # change before using real student data
 SOFFICE = os.environ.get("SOFFICE") or shutil.which("soffice") or r"C:\Program Files\LibreOffice\program\soffice.exe"
 DATA = Path(__file__).parent / "data"; DATA.mkdir(exist_ok=True)
 
@@ -77,7 +77,7 @@ def admin_login():
     if request.method == "POST":
         f = request.form
         if locked(): msg = "Too many attempts. Try again in 15 minutes."
-        elif secrets.compare_digest(f["user"].encode(), ADMIN_USER.encode()) & secrets.compare_digest(f["password"].encode(), ADMIN_PASSWORD.encode()):
+        elif secrets.compare_digest(f["user"].strip().lower().encode(), ADMIN_USER.encode()) & secrets.compare_digest(f["password"].strip().encode(), ADMIN_PASSWORD.encode()):
             session.clear(); session["role"] = "admin"
             return redirect("/admin")
         else:
